@@ -4,6 +4,14 @@ editor if you plan to continue editing the block that represents it in
 the Block Editor! File corruption is VERY likely to occur.
 */
 /*
+ \brief FPGA-CTRL-01 Quartus block-design theory of operation.
+ \details This generated graphic source connects external FPGA pins to the
+ VHDL and primitive blocks required by the Mark III hardware controller.
+ Pin assignments and interface directions are described in the companion
+ FPGA_Pinout_Mk-III_Rev-A.csv file.  The Block Editor remains the canonical
+ graphical representation; use Quartus to modify this file.
+*/
+/*
 Copyright (C) 2020  Intel Corporation. All rights reserved.
 Your use of Intel Corporation's design tools, logic functions 
 and other software and tools, and any partner logic 

@@ -13,10 +13,8 @@ set_global_assignment -name DEVICE $part
 set_global_assignment -name TOP_LEVEL_ENTITY $TOP_LEVEL_ENTITY
 
 # Add source files
-set_global_assignment -name VHDL_FILE avalon_interface.vhd
-set_global_assignment -name VHDL_FILE sdram_fsm.vhd
-set_global_assignment -name VHDL_FILE sdram_fifo.vhd
-set_global_assignment -name VHDL_FILE sdram_controller.vhd
+set_global_assignment -name VHDL_FILE ../streaming_sdram_controller.vhd
+set_global_assignment -name VHDL_FILE ../ad9957_interface.vhd
 
 # Add constraint file
 set_global_assignment -name SDC_FILE synthesis_constraints.sdc
@@ -28,8 +26,8 @@ set_global_assignment -name ENABLE_TIMING_ANALYZER_MULTICORNER ON
 set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
 
 # Set simulation files (optional)
-set_global_assignment -name VHDL_FILE testbench.vhd -library work
-set_global_assignment -name SIMULATION_TOP_LEVEL testbench
+set_global_assignment -name VHDL_FILE ../ad9957_interface_tb.vhd -library work
+set_global_assignment -name SIMULATION_TOP_LEVEL ad9957_interface_tb
 
 # Save project
 project_close
