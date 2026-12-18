@@ -11,7 +11,7 @@
 AD9957_CONF ad9957_config;
 AD9957_DATA data;
 AD9957_REG reg;
-HAL_SPI_StateTypeDef error;
+HAL_StatusTypeDef error;
 extern SPI_HandleTypeDef hspi2;
 
 // Prototypes
@@ -458,4 +458,6 @@ HAL_SPI_StateTypeDef AD9957_ReadRegister(uint32_t *dataTarget, uint8_t regAddr) 
 	data = data + (buf[2] << 16);
 	data = data + (buf[1] << 8);
 	data = data + buf[0];
+	*dataTarget = data;
+	return HAL_SPI_STATE_READY;
 }

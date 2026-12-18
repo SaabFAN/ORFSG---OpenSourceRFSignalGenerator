@@ -12,6 +12,38 @@
 
 extern SPI_HandleTypeDef hspi2;
 
+/* Host register map implemented by the FPGA-Sources/ad9957_interface.vhd
+ * prototype.  Each register is 16 bits wide and addressed by an 8-bit index.
+ */
+#define FPGA_AD9957_REG_MODE        0x00
+#define FPGA_AD9957_REG_CONTROL     0x01
+#define FPGA_AD9957_REG_MODSUB      0x02
+#define FPGA_AD9957_REG_FREQ_LO     0x03
+#define FPGA_AD9957_REG_FREQ_HI     0x04
+#define FPGA_AD9957_REG_PHASE       0x05
+#define FPGA_AD9957_REG_AMPLITUDE   0x06
+#define FPGA_AD9957_REG_RAMP_START_LO 0x07
+#define FPGA_AD9957_REG_RAMP_START_HI 0x08
+#define FPGA_AD9957_REG_RAMP_STOP_LO  0x09
+#define FPGA_AD9957_REG_RAMP_STOP_HI  0x0A
+#define FPGA_AD9957_REG_RAMP_RATE     0x0B
+#define FPGA_AD9957_REG_SDRAM_ADDR_LO 0x10
+#define FPGA_AD9957_REG_SDRAM_ADDR_HI 0x11
+#define FPGA_AD9957_REG_SDRAM_LEN_LO  0x12
+#define FPGA_AD9957_REG_SDRAM_LEN_HI  0x13
+#define FPGA_AD9957_REG_IQ_I          0x14
+#define FPGA_AD9957_REG_IQ_Q          0x15
+#define FPGA_AD9957_REG_SDRAM_DATA    0x16
+#define FPGA_AD9957_REG_STATUS        0x80
+
+#define FPGA_AD9957_MODE_THROUGH      0
+#define FPGA_AD9957_MODE_FREQUENCY    1
+#define FPGA_AD9957_MODE_FREQUENCY_RAMP 2
+#define FPGA_AD9957_MODE_MODULATION   3
+#define FPGA_AD9957_MODE_IQ           4
+#define FPGA_AD9957_MODE_ARBITRARY    5
+#define FPGA_AD9957_MODE_INTERNAL_RAM 6
+
 /* Note on how to address the FPGA and its subsystems:
  * - MAX10_CS selects the FPGA. The FPGA ignores inputs or is transparent if MAX10_CS is HIGH
  * - FPGA_IRQ-PIN is active LOW and used in two ways determined by the status of MAX10_CS:

@@ -51,6 +51,7 @@
 // Chip Operating MOdes
 #define AD_QDUC 0x00
 #define AD_ST 0x01
+#define AD_SINGLE_TONE AD_ST
 #define AD_IDAC 0x02
 #define AD_OFF 0xFF
 // RAM Destinations / Operating-Modes

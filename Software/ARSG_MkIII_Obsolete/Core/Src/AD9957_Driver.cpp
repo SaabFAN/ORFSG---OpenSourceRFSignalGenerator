@@ -140,6 +140,8 @@ uint8_t AD9957_Driver::WriteFPGA(uint16_t *dataByte, uint32_t datalength,
 
 uint16_t AD9957_Driver::ReadFPGA(uint32_t startAddress) {
 	// Read ONE DataWord from the SDRAM-Area reserved for the AD9957-Subsystem
+	(void)startAddress;
+	return 0;
 }
 
 uint8_t AD9957_Driver::SetupRamp(double startFreq, double stopFreq,
@@ -301,7 +303,7 @@ uint8_t AD9957_Driver::Generate_Registers(uint8_t UpdateMode, uint8_t profile) {
 				+ (ad9957_config.QDUC_OSK * pow(2, 16))
 				+ (ad9957_config.QDUC_CCI_INVERSE_BYPASS * pow(2, 24))
 				+ (ad9957_config.QDUC_SPECTRAL_INVERT * pow(2, 25))
-				+ (ad9957_config.QDUC_CCI_INTERPOLATION_RATE * 2, 26));
+				+ (ad9957_config.QDUC_CCI_INTERPOLATION_RATE * pow(2, 26)));
 		reg.REG_QDUC0 = (int) ad9957_config.QDUC_FTW;
 		reg.REG_RAM = (int) 0;// TODO: Generate the content of the RAM-Register
 		// TODO: Update All Registers
@@ -457,6 +459,7 @@ uint8_t AD9957_Driver::WriteRegister(uint8_t regAddr) { // Subroutine that Write
 	case AUXDAC:
 		reglength = 5;
 		datawordL = &reg.REG_AUX_DAC;
+		break;
 	case AMP:
 		reglength = 5;
 		datawordL = &reg.REG_AMP;
@@ -492,4 +495,6 @@ uint8_t AD9957_Driver::WriteRegister(uint8_t regAddr) { // Subroutine that Write
 }
 uint32_t AD9957_Driver::ReadRegister(uint8_t regAddr) {
 	// Read one 32bit Register
+	(void)regAddr;
+	return 0;
 }

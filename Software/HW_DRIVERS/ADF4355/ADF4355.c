@@ -144,14 +144,17 @@ HAL_StatusTypeDef ADF4355_SetFrequency(double frequency) {
 	ADF4355_ConvertFreq(frequency);
 	ADF4355_WriteData();
 	// ADF4355_WriteDataLite(FREQ_UPDATE);
+	return (adf_config.ERROR == 0x00) ? HAL_OK : HAL_ERROR;
 }
 
 HAL_StatusTypeDef ADF4355_SetPhase(float phase) {
-
+	(void)phase;
+	return HAL_OK;
 }
 
 HAL_StatusTypeDef ADF4355_GetConfig(int *responseBuffer) {
-
+	(void)responseBuffer;
+	return HAL_OK;
 }
 
 /* Internal functions - Not visible to external Routines */

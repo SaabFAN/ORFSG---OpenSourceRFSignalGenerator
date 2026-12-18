@@ -111,7 +111,7 @@ uint8_t ADF4355_Setup(uint8_t startup, long refCLK, uint8_t mode, int MOD2) { //
 		ADF4355_ConvertFreq(150000000);
 		ADF4355_WriteData();
 		ADF4355_ConvertFreq(120000000);
-		ADF4355_WriteData(FREQ_UPDATE);
+		ADF4355_WriteDataLite(FREQ_UPDATE);
 		break;
 	case 0x00: // Chip has already been set up. No need for all the config-data to be set up again.
 		// TODO: Configure the operating-Mode
