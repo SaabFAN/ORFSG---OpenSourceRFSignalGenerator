@@ -17,7 +17,7 @@ pinout, not necessarily the VHDL wrapper or a working bitstream.
 | --- | --- |
 | Main design | [FPGA_CTRL_01.bdf](FPGA_CTRL_01.bdf) contains pin-level logic and other component symbols. [FPGA_CTRL_TLDF.vhd](FPGA_CTRL_TLDF.vhd) has an empty architecture and declares its physical ports as inputs, contrary to several pinout directions. No complete build or board behavior has been verified. |
 | AD9957 interface | [ad9957_interface.vhd](ad9957_interface.vhd) is an unconnected prototype that fails GHDL analysis; its modes and register map are not usable. |
-| SDRAM controller | [streaming_sdram_controller.vhd](streaming_sdram_controller.vhd) is an unconnected prototype that fails GHDL analysis; memory access and streaming are not usable. |
+| SDRAM controller | [streaming_sdram_controller.vhd](streaming_sdram_controller.vhd) passes GHDL analysis/elaboration and a self-checking simulation ([streaming_sdram_controller_tb.vhd](streaming_sdram_controller_tb.vhd)); streaming read/write and periodic refresh are validated. It is still not instantiated at the top level, and its Avalon port exposes status/scratch registers only (no host memory-access commands). |
 | ADF5355 serial | [adf5355_serial.vhd](adf5355_serial.vhd) is a standalone block with a passing simulation, but is not instantiated in the main design and is not a host-accessible API. |
 
 Firmware register tables and operation names below describe **intent**, not
@@ -125,22 +125,60 @@ net names are `DRAM_A0-A11`, `DRAM_BA0-BA1`, `DRAM_DQ0-DQ15`,
 The pinout declares 13 FPGA address bits, but only `DRAM_A0-A11` are named
 on the memory schematic; the extra FPGA address bit's use requires checking.
 
-The prototype SDRAM controller declares dedicated streaming ports and an
-Avalon-style status interface. These declarations are not a working interface:
+The SDRAM controller declares dedicated streaming ports and an Avalon-style
+status interface. The streaming paths are implemented and validated by a
+self-checking GHDL simulation, but the block is still not instantiated at the
+top level:
 
 | Interface | Purpose |
 | --- | --- |
-| `stream_wr_addr`, `stream_wr_data`, `stream_wr_en`, `stream_wr_ready` | Intended sample-write handshake |
-| `stream_rd_addr`, `stream_rd_req`, `stream_rd_ready`, `stream_rd_pop`, `stream_rd_data`, `stream_rd_valid` | Intended read-request and FIFO interface |
-| `av_address`, `av_read`, `av_readdata` | Prototype status reads at `0x00-0x02` |
+| `stream_wr_addr`, `stream_wr_data`, `stream_wr_en`, `stream_wr_ready` | Sample-write handshake; a burst is dispatched once one burst length (8 words by default) is buffered |
+| `stream_rd_addr`, `stream_rd_req`, `stream_rd_ready`, `stream_rd_pop`, `stream_rd_data`, `stream_rd_valid` | Read-request handshake and read FIFO |
+| `av_address`, `av_read`, `av_readdata` | Status reads: `0x00` status (bit 1 ready, bit 2 sticky overflow), `0x01` read-FIFO occupancy, `0x02` write-FIFO occupancy |
 
-The prototype also declares `av_write` and `av_writedata`; it does not
-implement a usable host memory interface. GHDL analysis fails at `rd_count(7)`
-because `rd_count` is an integer. The control and FIFO processes also drive
-some of the same state, and initialization, timing, refresh and throughput
-have not been validated. No seamless or predictive streaming is established.
-The prototype has a 24-bit read address, whereas the AD9957 prototype exposes
-a 32-bit read address; they are not instantiated or connected.
+The controller also declares `av_write` and `av_writedata`; writing `0x03`
+clears the read-FIFO overflow flag and `0x10` is a scratch register, but these
+are not yet wired to a host memory-access command interface. GHDL analysis and
+elaboration now pass (the former `rd_count(7)` integer-index error is fixed),
+each signal has a single owning process, and initialization, burst timing and
+periodic refresh are exercised by
+[streaming_sdram_controller_tb.vhd](streaming_sdram_controller_tb.vhd).
+Write bursts are dispatched in multiples of the programmed burst length (8
+words by default), so hosts should supply data in multiples of that size (a
+leftover of fewer than one burst stays in the FIFO); tRAS/tDAL are not fully
+honored. The controller's default read address is 24 bits, whereas the AD9957
+prototype exposes a 32-bit read address; they are not instantiated or
+connected.
+
+### Configuring the controller for a different SDRAM chip
+
+The controller is parameterized by VHDL generics, so a different SDRAM part
+(different size, geometry, speed or latency) is selected at elaboration time
+without editing the source. The defaults match the populated
+`IS42S16400J-7TLI`:
+
+| Generic | Default | Meaning |
+| --- | --- | --- |
+| `CLK_FREQ_HZ` | 50,000,000 | System clock in Hz; all timing waits are derived from it |
+| `REFRESH_ROWS` | 8192 | Rows per bank that must be refreshed within the refresh window |
+| `REFRESH_PERIOD_NS` | 64,000,000 | Refresh window in ns (some industrial parts need 32 ms) |
+| `ROW_BITS` | 12 | Row-address bits (ACTIVE drives A0..A[ROW_BITS-1]) |
+| `COL_BITS` | 10 | Column-address bits; must be <= 10 because A10 is the auto-precharge bit |
+| `BANK_BITS` | 2 | Bank-address bits; sizes the per-bank open-row cache |
+| `DATA_BITS` | 16 | Data-bus width (4, 8 or 16); streaming ports and FIFOs scale with it |
+| `ADDR_PINS` | 13 | Physical address pins; must be >= max(ROW_BITS, COL_BITS) |
+| `CAS_LATENCY` | 2 | CAS latency in clocks (2 or 3); programs mode register M6-M4 and the read-capture latency |
+| `BURST_LENGTH` | 8 | Burst length in words (1, 2, 4 or 8); programs mode register M2-M0 |
+| `T_RCD_NS` | 20 | tRCD (ACTIVE-to-CAS) in ns, rounded up to whole clock cycles |
+| `T_RFC_NS` | 60 | tRFC (refresh cycle time) in ns, rounded up to whole clock cycles |
+
+The host-facing address is `[row | bank | column]` with
+`ROW_BITS+BANK_BITS+COL_BITS` bits (24 by default). The mode register is
+computed from `BURST_LENGTH` and `CAS_LATENCY` (sequential burst, standard
+operation); with the defaults it reproduces the previous hard-coded value
+0x23 exactly. The self-checking testbench is likewise parameterized and was
+verified by GHDL for both the default configuration and an alternate one
+(x8 data, 4-word bursts, CAS latency 3, 12 address pins).
 
 ## AD9957 DDS Interface
 
@@ -286,7 +324,8 @@ example and does not replace the pinout-specific constraints.
 The repository currently combines:
 
 1. a block design and pinout with an empty VHDL wrapper;
-2. standalone AD9957 and SDRAM prototypes that do not pass GHDL analysis;
+2. a standalone AD9957 prototype that does not pass GHDL analysis, and a
+   standalone SDRAM controller that passes GHDL analysis and simulation;
 3. a standalone, simulated ADF5355 register serializer;
 4. firmware header declarations for an intended host API.
 
@@ -347,9 +386,12 @@ would carry no more than 100 million I/Q pairs per second before SDRAM
 refresh and burst overhead.
 
 The repository's SDRAM is part number `IS42S16400J-7TLI`; the suffix does
-not establish a 200 MHz rating. Also, the supplied SDRAM controller prototype
-does not implement a verified address generator or complete SDRAM timing
-sequence, so 125 MS/s is not a supported measured limit at present.
+not establish a 200 MHz rating. Also, while the supplied SDRAM controller
+implements a complete command timing sequence (power-up initialization,
+tRCD/tRFC waits, periodic refresh, and burst read/write) validated in
+simulation, it does not yet implement a host address-generator / memory-access
+command interface, and 125 MS/s remains an unvalidated target rather than a
+supported measured limit.
 
 ### ADF5355/ADF4356 autonomous control
 

@@ -1,0 +1,17 @@
+Notes about programming the AD9910:
+
+Setup of the Chip: 
+- RefIn-Frequency: 40 MHz
+- Desired Clock-Frequency: 1 Ghz
+- REGISTER to Program to setup the Internal Clock-Frequency: CFR3 (Address: 0x02 (BYTE: 00000010b)) - Settings: 
+	- DRV0 (Bits 29 - 28): 00 (RefCLK Out OFF)
+	- Selected VCO (Bits 27 - 24): 101 (VCO5 (930 MHz to 1030 MHz))
+	- Icp (PLL Charge Pump) (Bits: 21 - 19): EXPERIMENT REQUIRED
+	- REFCLK DIVIDER BYPASS (bit 15): 0 (OFF)
+	- REFCLK INPUT DIVIDER RESET B (Bit 14): 0 (OFF)
+	- PFD RESET (Bit 10): 0 (OFF)
+	- PLL ENABLE (Bit 8): 1 (ON)
+	- N-Divider (Bits 7 - 1): 0011001b
+
+FrequencyTuningWord: 
+Calculated by following formula: FTW = round((2^32)*(fout/fsysclock))

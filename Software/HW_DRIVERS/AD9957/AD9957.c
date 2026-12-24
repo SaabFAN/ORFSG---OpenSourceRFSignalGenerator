@@ -1,119 +1,107 @@
-/*
+﻿/*
  * AD9957.c
  *
  *  Created on: Aug 23, 2020
  *      Author: voyag
  */
 
+/**
+ * @file AD9957.c
+ * @brief Direct-SPI hardware driver for the Analog Devices AD9957.
+ *
+ * The driver mirrors the AD9957 configuration and output-register values in
+ * #ad9957_config and #reg.  Setup routines calculate a configuration image,
+ * register assembly functions encode that image according to the AD9957
+ * register layout, and SPI functions transfer the encoded instruction/data
+ * words to the device.
+ *
+ * The control sequence is:
+ * -# set the reference clock and one of the QDUC, single-tone, IDAC, or
+ *    power-down operating modes;
+ * -# assert reset and I/O-reset pins to establish a known device state;
+ * -# calculate the system clock, frequency tuning word, phase word, and
+ *    amplitude scale factor;
+ * -# assemble the configuration registers and active profile registers; and
+ * -# transfer the words through SPI2, pulsing I/O update after the write.
+ *
+ * SPI writes use the AD9957 instruction byte followed by MSB-first register
+ * data.  Forty-eight-bit RAM-segment registers and sixty-four-bit profile
+ * registers require special splitting of their high and low words.  The
+ * independent FPGA interface is not configured or controlled by this file.
+ */
+
 #include "AD9957.h"
 
-// Variables
+/** @brief Mirrored AD9957 operating and register-assembly configuration. */
 AD9957_CONF ad9957_config;
+/** @brief Runtime single-tone and QDUC values supplied by the application. */
 AD9957_DATA data;
+/** @brief Encoded AD9957 register values prepared for SPI transmission. */
 AD9957_REG reg;
+/** @brief Status of the most recently executed setup operation. */
 HAL_StatusTypeDef error;
 extern SPI_HandleTypeDef hspi2;
 
-// Prototypes
-HAL_SPI_StateTypeDef AD9957_GenerateRegisters(uint8_t UpdateMode,
+/**
+ * @brief Assemble AD9957 register values and transmit the requested update set.
+ * @param UpdateMode 0xFF for configuration, 0x01 for a profile update.
+ * @param profile Profile-register instruction address used by an update.
+ * @return HAL status of the generated register transfers.
+ *
+ * Each register field is positioned into the appropriate AD9957 bit field.
+ * Full setup writes CFR1, CFR2, CFR3, auxiliary DAC, and I/O-update registers.
+ * Profile updates write amplitude and the selected 64-bit profile register.
+ */
+HAL_StatusTypeDef AD9957_GenerateRegisters(uint8_t UpdateMode,
 		uint8_t profile);
-HAL_SPI_StateTypeDef AD9957_WriteRegister(uint8_t regAddr);
-HAL_SPI_StateTypeDef AD9957_ReadRegister(uint32_t *dataTarget, uint8_t regAddr);
+/** @brief Encode and transmit one AD9957 register. */
+HAL_StatusTypeDef AD9957_WriteRegister(uint8_t regAddr);
+/** @brief Read one 32-bit AD9957 register. */
+HAL_StatusTypeDef AD9957_ReadRegister(uint32_t *dataTarget, uint8_t regAddr);
 
+/**
+ * @brief Reset and configure the AD9957.
+ * @param refCLK Reference-clock frequency in Hz; currently 20000000 only.
+ * @param chip_mode One of AD_QDUC, AD_ST, AD_IDAC, or AD_OFF.
+ * @param int_RAM_mode Must be AD_RAM_OFF; RAM playback is not implemented.
+ * @return HAL status; HAL_TIMEOUT means PLL lock was not observed.
+ *
+ * This function selects the DAC operating mode, derives SYSCLK as REFCLK times
+ * the PLL multiplier, pulses the hardware reset and I/O-reset signals, creates
+ * the default output values, writes the configuration registers, and checks
+ * the PLL lock indicator.
+ */
 HAL_StatusTypeDef AD9957_Setup(long refCLK, uint8_t chip_mode,
-		uint8_t int_RAM_mode) {	// Setup of the AD9957-Chip
-	error = 0x00;
-	if (refCLK < AD_MIN_REF_CLK) {
-		ad9957_config.REFCLK = AD_MIN_REF_CLK;
-	} else {
-		ad9957_config.REFCLK = refCLK;
+		uint8_t int_RAM_mode) {
+	if (refCLK != AD_MIN_REF_CLK || int_RAM_mode != AD_RAM_OFF ||
+			(chip_mode != AD_QDUC && chip_mode != AD_ST &&
+			 chip_mode != AD_IDAC && chip_mode != AD_OFF)) {
+		return error = HAL_ERROR;
 	}
-	// Setting up the Chip-Configuration
-	ad9957_config.CFR1_OP_MODE = chip_mode;	// Set the Chip-Mode (IDAC, QDUC, SINGLE TONE, OFF)
-	ad9957_config.CFR1_SDIO_IN_ONLY = 1;// Configure the SDIO-Pin to be only Input
-	switch (chip_mode) { // Update the config-variable according to selected Chip Mode
-	case AD_QDUC:
-		ad9957_config.CFR1_DIGI_PWRDN = 0;				// Switch the Chip ON
-		ad9957_config.CFR1_DAC_PWRDN = 0;				// Switch DAC ON
-		ad9957_config.CFR1_REFCLK_IN_PWRDN = 0;		// Switch Clock Inputs ON
-		ad9957_config.CFR1_AUXDAC_PWRDN = 0;			// Switch AuxDAC ON
-		ad9957_config.CFR1_EXT_PWRDN_MODE = 0;// Switch EXT Power Down-Control to FAST RECOVERY-Mode
-		ad9957_config.CFR2_SYNC_CLK_EN = 1;
-		ad9957_config.CFR2_PDCLK_ENABLE = 1;// Enable PDCLK (Parallel Data Clock)
-		ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE = 1;
-		ad9957_config.CFR3_DRV0 = 0x01;	// Set the REFCLK_OUT to LOW CURRENT-Mode
-		ad9957_config.CFR3_VCO_SELECT = 0x05;// Select VCO5 (guaranteed to operate at 1 GHZ)
-		ad9957_config.CFR3_ICP = 0x03;// Set Charge Pump Current for the PLL to 287uA TODO: Experiment with this value to get maximum performance (minimal Phase Noise)
-		ad9957_config.CFR3_REFCLK_DIV_BYPASS = 0;// Set the Bypass-Path to OFF
-		ad9957_config.CFR3_REFCLK_DIV_RESET = 1;// Deselect the Divider in the Bypass-Path (Reduces noise)
-		ad9957_config.CFR3_PLL_ENABLE = 1;				// ENABLE the PLL
-		ad9957_config.CFR3_N = 50;// N-Value of the PLL (Multiplier for the RefCLK)
-		ad9957_config.FSC = 0x7F;// Set the Full Scale output-current to Maximum
-		ad9957_config.AMP_RAMP_RATE = 128;// Set the Amp RAMP-Rate (Arbitrary Value - Can be Updated later)
-		ad9957_config.AMP_ASF = (int) (1.0 * (pow(2, 14) - 1));	// Set the Amplitude Scale-Factor to 1.0 (100%)
-		ad9957_config.AMP_STEP_SIZE = 0;// Set Amplitude Step-Size to 0 // TODO: FIND OUT THE ACTUAL STEP SIZE
-		break;
-	case AD_ST:
-		ad9957_config.CFR1_DIGI_PWRDN = 0;
-		ad9957_config.CFR1_DAC_PWRDN = 0;
-		ad9957_config.CFR1_REFCLK_IN_PWRDN = 0;
-		ad9957_config.CFR1_AUXDAC_PWRDN = 0;
-		ad9957_config.CFR1_EXT_PWRDN_MODE = 0;
-		ad9957_config.CFR2_EN_PROFILE_REG_ASF_SRC = 1;
-		ad9957_config.CFR2_SYNC_CLK_EN = 1;
-		ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE = 1;
-		ad9957_config.CFR2_PDCLK_ENABLE = 1;
-		ad9957_config.CFR3_DRV0 = 0x02;
-		ad9957_config.CFR3_VCO_SELECT = 0x05;
-		ad9957_config.CFR3_ICP = 0x03;
-		ad9957_config.CFR3_REFCLK_DIV_BYPASS = 0;
-		ad9957_config.CFR3_REFCLK_DIV_RESET = 1;
-		ad9957_config.CFR3_PLL_ENABLE = 1;
-		ad9957_config.CFR3_N = 50;
-		ad9957_config.FSC = 0x7F;
-		ad9957_config.AMP_RAMP_RATE = 128;
-		ad9957_config.AMP_ASF = (int) (1.0 * (pow(2, 14) - 1));
-		ad9957_config.AMP_STEP_SIZE = 0;
-		break;
-	case AD_IDAC:
-		ad9957_config.CFR1_DIGI_PWRDN = 0;
-		ad9957_config.CFR1_DAC_PWRDN = 0;
-		ad9957_config.CFR1_REFCLK_IN_PWRDN = 0;
-		ad9957_config.CFR1_AUXDAC_PWRDN = 0;
-		ad9957_config.CFR1_EXT_PWRDN_MODE = 0;
-		ad9957_config.CFR2_EN_PROFILE_REG_ASF_SRC = 1;
-		ad9957_config.CFR2_SYNC_CLK_EN = 1;
-		ad9957_config.CFR2_PDCLK_ENABLE = 1;
-		ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE = 1;
-		ad9957_config.CFR3_DRV0 = 0x03;
-		ad9957_config.CFR3_VCO_SELECT = 0x05;
-		ad9957_config.CFR3_ICP = 0x03;
-		ad9957_config.CFR3_REFCLK_DIV_BYPASS = 0;
-		ad9957_config.CFR3_REFCLK_DIV_RESET = 1;
-		ad9957_config.CFR3_PLL_ENABLE = 1;
-		ad9957_config.CFR3_N = 50;
-		ad9957_config.FSC = 0x7F;
-		ad9957_config.AMP_RAMP_RATE = 128;
-		ad9957_config.AMP_ASF = (int) (1.0 * (pow(2, 14) - 1));
-		ad9957_config.AMP_STEP_SIZE = 0;
-		break;
-	case AD_OFF:	// Power OFF-Mode: Switch OFF the Output-DAC.
-		ad9957_config.CFR1_DIGI_PWRDN = 0;
-		ad9957_config.CFR1_DAC_PWRDN = 1;
-		ad9957_config.CFR1_REFCLK_IN_PWRDN = 0;
-		ad9957_config.CFR1_AUXDAC_PWRDN = 0;
-		ad9957_config.CFR1_EXT_PWRDN_MODE = 1;
-		break;
-	}
-	switch (int_RAM_mode) {
-	// TODO: Configure Chip to use internal RAM depending on the settings
-	case AD_RAM_OFF:
-		ad9957_config.CFR1_RAM_EN = 0;
-		break;
-	default:
-		ad9957_config.CFR1_RAM_EN = 0;
-		break;
-	}
+	ad9957_config = (AD9957_CONF){0};
+	reg = (AD9957_REG){0};
+	error = HAL_OK;
+	ad9957_config.REFCLK = refCLK;
+	ad9957_config.CFR1_OP_MODE = chip_mode == AD_OFF ? AD_ST : chip_mode;
+	ad9957_config.CFR1_SDIO_IN_ONLY = 1;
+	ad9957_config.CFR1_DAC_PWRDN = chip_mode == AD_OFF;
+	ad9957_config.CFR2_EN_PROFILE_REG_ASF_SRC = chip_mode == AD_ST;
+	ad9957_config.CFR2_SYNC_CLK_EN = 1;
+	ad9957_config.CFR2_PDCLK_ENABLE = 1;
+	ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE = 1;
+	ad9957_config.CFR3_DRV0 = 1;
+	ad9957_config.CFR3_VCO_SELECT = 5;
+	ad9957_config.CFR3_ICP = 3;
+	ad9957_config.CFR3_REFCLK_DIV_RESET = 1;
+	ad9957_config.CFR3_PLL_ENABLE = 1;
+	ad9957_config.CFR3_N = 50;
+	ad9957_config.FSC = 0x7F;
+	ad9957_config.AMP_RAMP_RATE = 128;
+	ad9957_config.AMP_ASF = 0x3FFF;
+	/* At 1 GHz, the CCI interpolation factor must be at least two. */
+	ad9957_config.QDUC_CCI_INTERPOLATION_RATE = 2;
+	ad9957_config.QDUC_OSK = 0x80;
+	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_RESET);
 	HAL_GPIO_WritePin(AD9957_RESET_GPIO_Port, AD9957_RESET_Pin, GPIO_PIN_SET);	// RESET the Chip
 	HAL_Delay(1);
 	HAL_GPIO_WritePin(AD9957_RESET_GPIO_Port, AD9957_RESET_Pin, GPIO_PIN_RESET);	// End the Reset-Condition, put chip back into working-mode.
@@ -125,15 +113,31 @@ HAL_StatusTypeDef AD9957_Setup(long refCLK, uint8_t chip_mode,
 	AD9957_CWAmplitude(0.9);
 	AD9957_CWPhase(90.0);
 	AD9957_CWFreq(50000000);
-	AD9957_GenerateRegisters(0xFF, PROFILE_0);
-	for (int i = 0; i < 7; i++) {
-		AD9957_GenerateRegisters(0x01, PROFILE_0 + i);
+	error = AD9957_GenerateRegisters(0xFF, PROFILE_0);
+	if (error != HAL_OK) {
+		return error;
 	}
-	error = AD9957_PLLCheck();
-	return error;
+	for (int i = 0; i < 8; i++) {
+		error = AD9957_GenerateRegisters(0x01, PROFILE_0 + i);
+		if (error != HAL_OK) {
+			return error;
+		}
+	}
+	for (int i = 0; i < 100; i++) {
+		if (AD9957_PLLCheck() == HAL_OK) {
+			return error = HAL_OK;
+		}
+		HAL_Delay(1);
+	}
+	return error = HAL_TIMEOUT;
 }
 
-HAL_StatusTypeDef AD9957_PLLCheck() {// Checks the Lock-Signal of the AD9957 PLL
+/**
+ * @brief Check the AD9957 PLL lock input.
+ * @retval HAL_OK PLL_LOCK is asserted.
+ * @retval HAL_ERROR PLL_LOCK is not asserted.
+ */
+HAL_StatusTypeDef AD9957_PLLCheck() {
 	if (HAL_GPIO_ReadPin(AD9957_PLL_LOCK_GPIO_Port, AD9957_PLL_LOCK_Pin)
 			== GPIO_PIN_SET) {
 		return HAL_OK;
@@ -142,322 +146,275 @@ HAL_StatusTypeDef AD9957_PLLCheck() {// Checks the Lock-Signal of the AD9957 PLL
 	}
 }
 
+/**
+ * @brief Calculate and store the frequency-tuning word for a continuous-wave
+ *        frequency.
+ * @param frequency Requested output frequency in Hz.
+ * @return HAL_ERROR for invalid input; otherwise the stored driver status.
+ *
+ * FTW = frequency / SYSCLK * 2^32, clipped to the 32-bit register range.
+ */
 HAL_StatusTypeDef AD9957_CWFreq(int frequency) {
-	double ftw = pow(2, 32) - 1;
-	ftw = ftw * (frequency / ad9957_config.SYSCLK);
-	ad9957_config.ST_FTW = (int) ftw;
+	if (frequency < 0 || ad9957_config.SYSCLK <= 0.0) {
+		return HAL_ERROR;
+	}
+	uint64_t ftw = (uint64_t)(((double)(uint32_t)frequency
+			* 4294967296.0) / ad9957_config.SYSCLK);
+	if (ftw > UINT32_MAX) {
+		ftw = UINT32_MAX;
+	}
+	ad9957_config.ST_FTW = (uint32_t)ftw;
 	ad9957_config.QDUC_FTW = ad9957_config.ST_FTW;
 	return error;
 }
 
+/**
+ * @brief Calculate and store the continuous-wave amplitude scale factor.
+ * @param amplitude Output amplitude from 0.0 (off) to 1.0 (full scale).
+ * @return HAL_ERROR for invalid input; otherwise the stored driver status.
+ */
 HAL_StatusTypeDef AD9957_CWAmplitude(float amplitude) {
-	float asf = pow(2, 14) - 1;
-	ad9957_config.ST_ASF = (int) (asf * amplitude);
+	if (!(amplitude >= 0.0f && amplitude <= 1.0f)) {
+		return HAL_ERROR;
+	}
+	ad9957_config.ST_ASF = (uint16_t)(16383.0f * amplitude);
 	return error;
 }
 
+/**
+ * @brief Calculate and store the single-tone phase offset word.
+ * @param phase Phase offset in degrees in the range [0, 360).
+ * @return HAL_ERROR for invalid input; otherwise the stored driver status.
+ */
 HAL_StatusTypeDef AD9957_CWPhase(float phase) {
-	// Calculate the Phase Offset Word: 360°/14bit breites Register = 0.022°/LSB
-	ad9957_config.ST_POW = (int) (phase / 0.022);
+	if (!(phase >= 0.0f && phase < 360.0f)) {
+		return HAL_ERROR;
+	}
+	ad9957_config.ST_POW = (unsigned int)((double)phase * 65536.0 / 360.0);
 	return error;
 }
 
+/**
+ * @brief Fill the AD9957 internal RAM using an application-supplied buffer.
+ * @param databuffer Samples or configuration words to place in internal RAM.
+ * @return HAL_ERROR because the required length and segment are unspecified.
+ *
+ * @note This implementation is currently a placeholder; it does not perform
+ *       SPI transfers or write to the AD9957 RAM register.
+ */
 HAL_StatusTypeDef AD9957_FillIntRAM(int *databuffer) {
-	return error;
+	(void)databuffer;
+	return HAL_ERROR;
 }
 
-HAL_SPI_StateTypeDef AD9957_GenerateRegisters(uint8_t UpdateMode,
+/**
+ * @brief Assemble AD9957 register values and transmit the requested update set.
+ * @param UpdateMode 0xFF for configuration, 0x01 for a profile update.
+ * @param profile Profile-register instruction address used by an update.
+ * @return HAL status of the generated register transfers.
+ */
+HAL_StatusTypeDef AD9957_GenerateRegisters(uint8_t UpdateMode,
 		uint8_t profile) {
 	switch (UpdateMode) {
 	case 0xFF:
-		reg.REG_CFR1 = (int) ((ad9957_config.CFR1_LSB_FIRST * pow(2, 0))
-				+ (ad9957_config.CFR1_SDIO_IN_ONLY * pow(2, 1))
-				+ (ad9957_config.CFR1_AUTO_PWRDN * pow(2, 2))
-				+ (ad9957_config.CFR1_EXT_PWRDN_MODE * pow(2, 3))
-				+ (ad9957_config.CFR1_AUXDAC_PWRDN * pow(2, 4))
-				+ (ad9957_config.CFR1_REFCLK_IN_PWRDN * pow(2, 5))
-				+ (ad9957_config.CFR1_DAC_PWRDN * pow(2, 6))
-				+ (ad9957_config.CFR1_DIGI_PWRDN * pow(2, 7))
-				+ (ad9957_config.CFR1_OSK_AUTO * pow(2, 8))
-				+ (ad9957_config.CFR1_OSK_ENABLE * pow(2, 9))
-				+ (ad9957_config.CFR1_LOAD_ARR_IOUP * pow(2, 10))
-				+ (ad9957_config.CFR1_CLR_PHASE_ACCU * pow(2, 11))
-				+ (ad9957_config.CFR1_AUTOCLR_PHASE_ACCU * pow(2, 13))
-				+ (ad9957_config.CFR1_SEL_DDS_OUTPUT * pow(2, 16))
-				+ (ad9957_config.CFR1_CLEAR_CCI * pow(2, 21))
-				+ (ad9957_config.CFR1_INV_SINC_FILT * pow(2, 22))
-				+ (ad9957_config.CFR1_MAN_OSK_CTRL * pow(2, 23))
-				+ (ad9957_config.CFR1_OP_MODE * pow(2, 24))
-				+ (ad9957_config.CFR1_RAM_PB_DEST * pow(2, 28))
-				+ (ad9957_config.CFR1_RAM_EN * pow(2, 31)));// Calculate CFR1
-		reg.REG_CFR2 = (int) ((ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE
-				* pow(2, 5))
-				+ (ad9957_config.CFR2_DATA_ASSEMB_HOLD_LAST * pow(2, 6))
-				+ (ad9957_config.CFR2_Q_FIRST_DATA_PROC * pow(2, 8))
-				+ (ad9957_config.CFR2_TXENABLE_INVERT * pow(2, 9))
-				+ (ad9957_config.CFR2_PDCLK_INVERT * pow(2, 10))
-				+ (ad9957_config.CFR2_PDCLK_ENABLE * pow(2, 11))
-				+ (ad9957_config.CFR2_DATA_FORMAT * pow(2, 12))
-				+ (ad9957_config.CFR2_PDCLK_RATE * pow(2, 13))
-				+ (ad9957_config.CFR2_IOUP_RATE_DIV * pow(2, 14))
-				+ (ad9957_config.CFR2_READ_EFF_FTW * pow(2, 16))
-				+ (ad9957_config.CFR2_SYNC_CLK_EN * pow(2, 22))
-				+ (ad9957_config.CFR2_INT_IOUP_ACTIVE * pow(2, 23))
-				+ (ad9957_config.CFR2_EN_PROFILE_REG_ASF_SRC * pow(2, 24))
-				+ (ad9957_config.CFR2_BLACKFIN_EARLY_FRAME_SYNC * pow(2, 29))
-				+ (ad9957_config.CFR2_BLACKFIN_BIT_ORDER * pow(2, 30))
-				+ (ad9957_config.CFR2_BLACKFIN_ACTIVE * pow(2, 31)));
-		reg.REG_CFR3 = (int) ((ad9957_config.CFR3_N * pow(2, 1))
-				+ (ad9957_config.CFR3_PLL_ENABLE * pow(2, 8))
-				+ (ad9957_config.CFR3_REFCLK_DIV_RESET * pow(2, 14))
-				+ (ad9957_config.CFR3_REFCLK_DIV_BYPASS * pow(2, 15))
-				+ (7 * pow(2, 16))
-				+ (ad9957_config.CFR3_ICP * pow(2, 19))
-				+ (ad9957_config.CFR3_VCO_SELECT * pow(2, 24))
-				+ (1 * pow(2, 27))
-				+ (ad9957_config.CFR3_DRV0 * pow(2, 28)));
-		reg.REG_AUX_DAC = (int) ad9957_config.FSC;
-		reg.REG_AUX_DAC = reg.REG_AUX_DAC + 0x7f00;
-		reg.REG_IOUP_RATE = (int) ad9957_config.IOUPDATE_RATE;
-		reg.REG_RAMSEG0_1 = (int) ad9957_config.RAM_ADDRESS_STEP_RATE_0;
-		reg.REG_RAMSEG0_0 = (int) ((ad9957_config.RAM_PB_MODE_0 * pow(2, 0))
-				+ (ad9957_config.RAM_START_ADDR_0 * pow(2, 6))
-				+ (ad9957_config.RAM_END_ADDR_0 * pow(2, 22)));
-		reg.REG_RAMSEG1_1 = (int) ad9957_config.RAM_ADDRESS_STEP_RATE_1;
-		reg.REG_RAMSEG1_0 = (int) ((ad9957_config.RAM_PB_MODE_1 * pow(2, 0))
-				+ (ad9957_config.RAM_START_ADDR_1 * pow(2, 6))
-				+ (ad9957_config.RAM_END_ADDR_1 * pow(2, 22)));
-		reg.REG_AMP = (int) ((ad9957_config.AMP_STEP_SIZE * pow(2, 0))
-				+ (ad9957_config.AMP_ASF * pow(2, 2))
-				+ (ad9957_config.AMP_RAMP_RATE * pow(2, 16)));
-		// reg.REG_MULTICHIP_SYNC = Assemble Multichip-Sync Register - Nothing to do here, since only one chip used.
-		reg.REG_ST1 = (int) ((ad9957_config.ST_POW * pow(2, 0))
-				+ (ad9957_config.ST_ASF * pow(2, 16)));
-		reg.REG_ST0 = (int) ad9957_config.ST_FTW;
-		reg.REG_QDUC1 = (int) ((ad9957_config.QDUC_POW * pow(2, 0))
-				+ (ad9957_config.QDUC_OSK * pow(2, 16))
-				+ (ad9957_config.QDUC_CCI_INVERSE_BYPASS * pow(2, 24))
-				+ (ad9957_config.QDUC_SPECTRAL_INVERT * pow(2, 25))
-				+ (ad9957_config.QDUC_CCI_INTERPOLATION_RATE * pow(2, 26)));
-		reg.REG_QDUC0 = (int) ad9957_config.QDUC_FTW;
-		reg.REG_RAM = (int) 0;// TODO: Generate the content of the RAM-Register
-		// TODO: Update All Registers
-		AD9957_WriteRegister(CFR1);
-		AD9957_WriteRegister(CFR2);
-		AD9957_WriteRegister(CFR3);
-		AD9957_WriteRegister(AUXDAC);
-		AD9957_WriteRegister(IOUPRATE);
-		break;
+		reg.REG_CFR1 = ((uint32_t)ad9957_config.CFR1_RAM_EN << 31)
+				| ((uint32_t)ad9957_config.CFR1_RAM_PB_DEST << 28)
+				| ((uint32_t)ad9957_config.CFR1_OP_MODE << 24)
+				| ((uint32_t)ad9957_config.CFR1_MAN_OSK_CTRL << 23)
+				| ((uint32_t)ad9957_config.CFR1_INV_SINC_FILT << 22)
+				| ((uint32_t)ad9957_config.CFR1_CLEAR_CCI << 21)
+				| ((uint32_t)ad9957_config.CFR1_SEL_DDS_OUTPUT << 16)
+				| ((uint32_t)ad9957_config.CFR1_AUTOCLR_PHASE_ACCU << 13)
+				| ((uint32_t)ad9957_config.CFR1_CLR_PHASE_ACCU << 11)
+				| ((uint32_t)ad9957_config.CFR1_LOAD_ARR_IOUP << 10)
+				| ((uint32_t)ad9957_config.CFR1_OSK_ENABLE << 9)
+				| ((uint32_t)ad9957_config.CFR1_OSK_AUTO << 8)
+				| ((uint32_t)ad9957_config.CFR1_DIGI_PWRDN << 7)
+				| ((uint32_t)ad9957_config.CFR1_DAC_PWRDN << 6)
+				| ((uint32_t)ad9957_config.CFR1_REFCLK_IN_PWRDN << 5)
+				| ((uint32_t)ad9957_config.CFR1_AUXDAC_PWRDN << 4)
+				| ((uint32_t)ad9957_config.CFR1_EXT_PWRDN_MODE << 3)
+				| ((uint32_t)ad9957_config.CFR1_AUTO_PWRDN << 2)
+				| ((uint32_t)ad9957_config.CFR1_SDIO_IN_ONLY << 1)
+				| ad9957_config.CFR1_LSB_FIRST;
+		reg.REG_CFR2 = ((uint32_t)ad9957_config.CFR2_BLACKFIN_ACTIVE << 31)
+				| ((uint32_t)ad9957_config.CFR2_BLACKFIN_BIT_ORDER << 30)
+				| ((uint32_t)ad9957_config.CFR2_BLACKFIN_EARLY_FRAME_SYNC << 29)
+				| ((uint32_t)ad9957_config.CFR2_EN_PROFILE_REG_ASF_SRC << 24)
+				| ((uint32_t)ad9957_config.CFR2_INT_IOUP_ACTIVE << 23)
+				| ((uint32_t)ad9957_config.CFR2_SYNC_CLK_EN << 22)
+				| ((uint32_t)ad9957_config.CFR2_READ_EFF_FTW << 16)
+				| ((uint32_t)ad9957_config.CFR2_IOUP_RATE_DIV << 14)
+				| ((uint32_t)ad9957_config.CFR2_PDCLK_RATE << 13)
+				| ((uint32_t)ad9957_config.CFR2_DATA_FORMAT << 12)
+				| ((uint32_t)ad9957_config.CFR2_PDCLK_ENABLE << 11)
+				| ((uint32_t)ad9957_config.CFR2_PDCLK_INVERT << 10)
+				| ((uint32_t)ad9957_config.CFR2_TXENABLE_INVERT << 9)
+				| ((uint32_t)ad9957_config.CFR2_Q_FIRST_DATA_PROC << 8)
+				| ((uint32_t)ad9957_config.CFR2_DATA_ASSEMB_HOLD_LAST << 6)
+				| ((uint32_t)ad9957_config.CFR2_SYNC_TIMING_VAL_DISABLE << 5);
+		reg.REG_CFR3 = ((uint32_t)ad9957_config.CFR3_DRV0 << 28)
+				| (1UL << 27)
+				| ((uint32_t)ad9957_config.CFR3_VCO_SELECT << 24)
+				| ((uint32_t)ad9957_config.CFR3_ICP << 19)
+				| (7UL << 16)
+				| ((uint32_t)ad9957_config.CFR3_REFCLK_DIV_BYPASS << 15)
+				| ((uint32_t)ad9957_config.CFR3_REFCLK_DIV_RESET << 14)
+				| ((uint32_t)ad9957_config.CFR3_PLL_ENABLE << 8)
+				| ((uint32_t)ad9957_config.CFR3_N << 1);
+		reg.REG_AUX_DAC = 0x7F00U | ad9957_config.FSC;
+		reg.REG_IOUP_RATE = ad9957_config.IOUPDATE_RATE;
+		reg.REG_RAMSEG0_1 = (uint16_t)ad9957_config.RAM_ADDRESS_STEP_RATE_0;
+		reg.REG_RAMSEG0_0 = ((uint32_t)ad9957_config.RAM_END_ADDR_0 << 22)
+				| ((uint32_t)ad9957_config.RAM_START_ADDR_0 << 6)
+				| ad9957_config.RAM_PB_MODE_0;
+		reg.REG_RAMSEG1_1 = (uint16_t)ad9957_config.RAM_ADDRESS_STEP_RATE_1;
+		reg.REG_RAMSEG1_0 = ((uint32_t)ad9957_config.RAM_END_ADDR_1 << 22)
+				| ((uint32_t)ad9957_config.RAM_START_ADDR_1 << 6)
+				| ad9957_config.RAM_PB_MODE_1;
+		reg.REG_AMP = ((uint32_t)ad9957_config.AMP_RAMP_RATE << 16)
+				| ((uint32_t)ad9957_config.AMP_ASF << 2)
+				| ad9957_config.AMP_STEP_SIZE;
+		{
+			const uint8_t addresses[] = {CFR1, CFR2, CFR3, AUXDAC, IOUPRATE};
+			for (unsigned int i = 0; i < sizeof(addresses); ++i) {
+				HAL_StatusTypeDef status = AD9957_WriteRegister(addresses[i]);
+				if (status != HAL_OK) {
+					return status;
+				}
+			}
+		}
+		return HAL_OK;
 	case 0x01:
 		// Update Only Registers for Single Tone-Mode
-		reg.REG_ST1 = (int) ((ad9957_config.ST_POW * pow(2, 0))
-				+ (ad9957_config.ST_ASF * pow(2, 16)));
-		reg.REG_ST0 = (int) ad9957_config.ST_FTW;
-		AD9957_WriteRegister(AMP);
-		AD9957_WriteRegister(profile);
-		break;
-	case 0x00:
-		// TODO: Update the Registers necessary for QDUC-Mode
-		break;
-	case 0x10:
-		// TODO: Update the Registers necessary for Interpolating DAC-Mode
-		break;
-		// TODO: Add more Cases to speed up the Register-Calculation Process by leaving out even more registers (e.g. Only Update Frequency Tuning Word)
+		reg.REG_ST1 = ((uint32_t)ad9957_config.ST_ASF << 16) | ad9957_config.ST_POW;
+		reg.REG_ST0 = ad9957_config.ST_FTW;
+		reg.REG_QDUC1 = ((uint32_t)ad9957_config.QDUC_CCI_INTERPOLATION_RATE << 26)
+				| ((uint32_t)ad9957_config.QDUC_SPECTRAL_INVERT << 25)
+				| ((uint32_t)ad9957_config.QDUC_CCI_INVERSE_BYPASS << 24)
+				| ((uint32_t)ad9957_config.QDUC_OSK << 16)
+				| ad9957_config.QDUC_POW;
+		reg.REG_QDUC0 = ad9957_config.QDUC_FTW;
+		{
+			HAL_StatusTypeDef status = AD9957_WriteRegister(AMP);
+			return status == HAL_OK ? AD9957_WriteRegister(profile) : status;
+		}
+	default:
+		return HAL_ERROR;
 	}
-	return error;
 }
 
-HAL_SPI_StateTypeDef AD9957_WriteRegister(uint8_t regAddr) { // Subroutine that Writes a Register-Set
-	// TODO: Assemble the Register-Values into 32bit Datawords
-	uint8_t result;	// Success? Yes / NO
-	uint8_t reglength;
-	uint32_t *datawordH;
-	uint32_t *datawordL;
+/**
+ * @brief Encode and transmit one AD9957 configuration or profile register.
+ * @param regAddr AD9957 instruction/register address.
+ * @return HAL_ERROR for unsupported addresses, otherwise the SPI status.
+ *
+ * The function constructs an MSB-first SPI buffer and pulses I/O update only
+ * after a successful transfer. HAL_Delay provides a pulse longer than one
+ * SYNC_CLK period; the HAL tick must be running.
+ */
+HAL_StatusTypeDef AD9957_WriteRegister(uint8_t regAddr) {
+	HAL_StatusTypeDef result;
+	uint8_t length = 4;
+	uint64_t word;
 	switch (regAddr) {
 	case PROFILE_7:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_6:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_5:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_4:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_3:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_2:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_1:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
-		}
-		break;
 	case PROFILE_0:
-		reglength = 9; // Profile-Register is 8 Bytes long, plus  Instruction-Byte
-		switch (ad9957_config.CFR1_OP_MODE) {
-		case AD_QDUC:
-			datawordL = &reg.REG_QDUC1;
-			datawordH = &reg.REG_QDUC0;
-			break;
-		case AD_ST:
-			datawordL = &reg.REG_ST1;
-			datawordH = &reg.REG_ST0;
-			break;
+		length = 8;
+		if (ad9957_config.CFR1_OP_MODE == AD_ST) {
+			word = ((uint64_t)reg.REG_ST1 << 32) | reg.REG_ST0;
+		} else if (ad9957_config.CFR1_OP_MODE == AD_QDUC ||
+				ad9957_config.CFR1_OP_MODE == AD_IDAC) {
+			word = ((uint64_t)reg.REG_QDUC1 << 32) | reg.REG_QDUC0;
+		} else {
+			return HAL_ERROR;
 		}
 		break;
 	case RAMSEG0:
-		reglength = 7; // Ramsegment-Register is 6 Bytes (48 Bits) long, plus Instruction-Byte
+		length = 6;
+		word = ((uint64_t)reg.REG_RAMSEG0_1 << 32) | reg.REG_RAMSEG0_0;
 		break;
 	case RAMSEG1:
-		reglength = 7; // Ramsegment-Register is 6 Bytes (48 Bits) long, plus Instruction-Byte
+		length = 6;
+		word = ((uint64_t)reg.REG_RAMSEG1_1 << 32) | reg.REG_RAMSEG1_0;
 		break;
 	case CFR1:
-		reglength = 5;
-		datawordL = &reg.REG_CFR1;
+		word = reg.REG_CFR1;
 		break;
 	case CFR2:
-		reglength = 5;
-		datawordL = &reg.REG_CFR2;
+		word = reg.REG_CFR2;
 		break;
 	case CFR3:
-		reglength = 5;
-		datawordL = &reg.REG_CFR3;
+		word = reg.REG_CFR3;
 		break;
 	case AUXDAC:
-		reglength = 5;
-		datawordL = &reg.REG_AUX_DAC;
+		word = reg.REG_AUX_DAC;
 		break;
 	case AMP:
-		reglength = 5;
-		datawordL = &reg.REG_AMP;
+		word = reg.REG_AMP;
 		break;
 	case IOUPRATE:
-		reglength = 5;
-		datawordL = &reg.REG_IOUP_RATE;
+		word = reg.REG_IOUP_RATE;
 		break;
 	default:
 		return HAL_ERROR;
 	}
-	uint8_t buf[reglength];
-	uint8_t transmitSize = reglength;
+	uint8_t buf[9];
 	buf[0] = regAddr;
-	reglength--;
-
-	// TODO: REWORK THIS SECTION TO MAKE IT COMPATIBLE WITH 6 BYTE LONG REGISTERS!
-	if (reglength > 6) {
-		for (int i = 0; i < 4; i++) {
-			buf[reglength - i] = (uint8_t) (*datawordH >> (i * 8)); // Split the value into 4 Bytes
-		}
-		reglength = reglength - 4;
+	for (uint8_t i = 0; i < length; ++i) {
+		buf[1 + i] = (uint8_t)(word >> (8 * (length - 1 - i)));
 	}
-	if (reglength > 4) {
-		for (int i = 0; i < 2; i++) {
-			buf[reglength - i] = (uint8_t) (*datawordH >> (i * 8)); // Split the value into 4 Bytes
-		}
-		reglength = reglength - 2;
-	}
-	for (int i = 0; i < 4; i++) {
-		buf[reglength - i] = (uint8_t) (*datawordL >> (i * 8)); // Split the value into 4 Bytes
-	}
-	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_SET);	// RESET the Data IO-System
-	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_RESET);	// Clear Data IO-System Reset
+	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_SET);
+	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_RESET);
 	HAL_GPIO_WritePin(AD9957_CS_GPIO_Port, AD9957_CS_Pin, GPIO_PIN_RESET); // Select the Chip (Start new transfer of data)
-	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_RESET); // Set the IOUpdate-Pin to LOW
-	result = HAL_SPI_Transmit(&hspi2, buf, transmitSize, 800); // Send the Data to the Chip via SPI2
-	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_SET); // Set the IOUpdate-Pin HIGH to load the data from the shift register into the register set by the instruction-byte
-	HAL_GPIO_WritePin(AD9957_CS_GPIO_Port, AD9957_CS_Pin, GPIO_PIN_SET); // Transfer over, Deselect Chip
+	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_RESET);
+	result = HAL_SPI_Transmit(&hspi2, buf, (uint16_t)(length + 1), 800);
+	HAL_GPIO_WritePin(AD9957_CS_GPIO_Port, AD9957_CS_Pin, GPIO_PIN_SET);
+	if (result == HAL_OK) {
+		HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_SET);
+		HAL_Delay(1);
+		HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_RESET);
+	}
 	return result;
 }
 
-HAL_SPI_StateTypeDef AD9957_ReadRegister(uint32_t *dataTarget, uint8_t regAddr) {
-	// Read one 32bit Register
+/**
+ * @brief Read one 32-bit AD9957 register.
+ * @param[out] dataTarget Receives the register value.
+ * @param regAddr AD9957 register instruction address.
+ * @return HAL status; the target is updated only after a successful transfer.
+ *
+ * The AD9957 read instruction is formed by setting bit 7 of the register
+ * address.  An instruction transfer is followed by receive of four data bytes.
+ */
+HAL_StatusTypeDef AD9957_ReadRegister(uint32_t *dataTarget, uint8_t regAddr) {
+	if (dataTarget == 0 || (regAddr != CFR1 && regAddr != CFR2 &&
+			regAddr != CFR3 && regAddr != AUXDAC && regAddr != IOUPRATE &&
+			regAddr != AMP && regAddr != CHIPSYNC)) {
+		return HAL_ERROR;
+	}
 	uint8_t regReadAddr = regAddr + 0x80;
 	uint8_t buf[4];
-	uint32_t data;
+	HAL_StatusTypeDef status;
+	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_SET);
+	HAL_GPIO_WritePin(AD9957_IORESET_GPIO_Port, AD9957_IORESET_Pin, GPIO_PIN_RESET);
 	HAL_GPIO_WritePin(AD9957_CS_GPIO_Port, AD9957_CS_Pin, GPIO_PIN_RESET); // Select the Chip
-	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_RESET); // Set the IOUpdate-Pin to LOW
-	HAL_SPI_Transmit(&hspi2, &regReadAddr, 1, 800); // Send the Data to the Chip via SPI2
-	HAL_Delay(1);
-	HAL_GPIO_WritePin(AD9957_IOUP_GPIO_Port, AD9957_IOUP_Pin, GPIO_PIN_SET); // Set the IOUpdate-Pin HIGH to load the data from the shift register into the register set by the instruction-byte
-	HAL_SPI_Receive(&hspi2, buf, 4, 800);
+	status = HAL_SPI_Transmit(&hspi2, &regReadAddr, 1, 800);
+	if (status == HAL_OK) {
+		status = HAL_SPI_Receive(&hspi2, buf, 4, 800);
+	}
 	HAL_GPIO_WritePin(AD9957_CS_GPIO_Port, AD9957_CS_Pin, GPIO_PIN_SET); // Transfer over, Deselect Chip
-	data = buf[3] << 24;
-	data = data + (buf[2] << 16);
-	data = data + (buf[1] << 8);
-	data = data + buf[0];
-	*dataTarget = data;
-	return HAL_SPI_STATE_READY;
+	if (status == HAL_OK) {
+		*dataTarget = ((uint32_t)buf[0] << 24)
+				| ((uint32_t)buf[1] << 16)
+				| ((uint32_t)buf[2] << 8)
+				| (uint32_t)buf[3];
+	}
+	return status;
 }

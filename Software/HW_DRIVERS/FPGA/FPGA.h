@@ -9,6 +9,7 @@
 #define INC_HW_DRIVERS_FPGADRIVER_H_
 
 #include "stm32f4xx_hal.h"
+#include <stdint.h>
 
 extern SPI_HandleTypeDef hspi2;
 
